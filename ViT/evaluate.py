@@ -1,24 +1,27 @@
 import os
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, cohen_kappa_score, roc_auc_score, confusion_matrix
-from sklearn.utils import resample
 from config import DEVICE, MODEL_SAVE_PATH
 from dataset import get_data_loaders
 from model import get_vit_model
 import seaborn as sns
 
 # ================= Bootstrap Resampling to Calculate 95% Confidence Interval =================
-def compute_bootstrap_ci(y_true, y_pred, y_prob, n_bootstraps=1000, ci=0.95):
-    print(f"Performing {n_bootstraps} Bootstrap resampling to calculate 95% confidence interval...")
+def compute_bootstrap_ci(y_true, y_pred, y_prob, patient_ids, n_bootstraps=1000, ci=0.95):
+    print(f"Computing confidence intervals from {n_bootstraps} patient bootstrap samples...")
     boot_acc, boot_prec, boot_rec, boot_f1, boot_kappa, boot_auc = [], [], [], [], [], []
     
-    indices = np.arange(len(y_true))
-    for i in range(n_bootstraps):
-        boot_idx = resample(indices, replace=True, n_samples=len(indices), random_state=i)
+    # Sort patients by ID and keep their test images in loader order.
+    clusters = list(pd.Series(patient_ids).groupby(patient_ids, sort=True).indices.values())
+    rng = np.random.default_rng(2026)
+    for _ in range(n_bootstraps):
+        sampled = rng.integers(0, len(clusters), size=len(clusters))
+        boot_idx = np.concatenate([clusters[i] for i in sampled])
         
         y_true_boot = y_true[boot_idx]
         y_pred_boot = y_pred[boot_idx]
@@ -52,6 +55,9 @@ def compute_bootstrap_ci(y_true, y_pred, y_prob, n_bootstraps=1000, ci=0.95):
 def evaluate():
     # 1. Get data and category names.
     _, _, test_loader, class_names = get_data_loaders()
+    # The test loader visits samples in dataset order.
+    paths = [Path(path) for path, _ in test_loader.dataset.samples]
+    patient_ids = np.array([path.parent.parent.name for path in paths])
     
     # 2. Load the model and its optimal weights.
     model = get_vit_model().to(DEVICE)
@@ -89,7 +95,7 @@ def evaluate():
     macro_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0)
     kappa = cohen_kappa_score(all_labels, all_preds)
     auc_roc = roc_auc_score(all_labels, all_probs, multi_class='ovr', average='macro')
-    ci_dict = compute_bootstrap_ci(all_labels, all_preds, all_probs, n_bootstraps=1000)
+    ci_dict = compute_bootstrap_ci(all_labels, all_preds, all_probs, patient_ids, n_bootstraps=1000)
 
     print("="*40)
     print("Model evaluation results ( with 95% confidence interval):")
@@ -106,6 +112,8 @@ def evaluate():
     
     # Construct the DataFrame to save detailed inference results
     df_results = pd.DataFrame({
+        'Image': [path.name for path in paths],
+        'Patient_ID': patient_ids,
         'True_Label': all_labels,
         'Pred_Label': all_preds
     })
